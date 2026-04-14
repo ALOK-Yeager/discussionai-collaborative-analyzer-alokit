@@ -62,6 +62,16 @@ import {
   type InputType,
 } from '@/lib/analysis-engine'
 import { saveHistoryItem } from '@/lib/analysis-history'
+import {
+  CLOUD_TRANSCRIPTION_OPTIONS,
+  DEFAULT_CLOUD_MODEL_ID,
+  DEFAULT_LOCAL_MODEL_ID,
+  LOCAL_MODEL_OPTIONS,
+  transcribeAudioCloud,
+  transcribeAudioLocal,
+} from '@/lib/speech-to-text'
+import { extractTextFromPDF, isPDFExtractionSupported } from '@/lib/pdf-extraction'
+import { extractAudioFromVideoStream, isVideoAudioExtractionSupported } from '@/lib/video-audio-extraction'
 
 const SAMPLE_DISCUSSION = `Rahul: Let's finalize the project topic today. We've been delaying this for too long.
 Priya: I agree. I think we should go with the AI-based discussion analyzer.
@@ -129,6 +139,11 @@ export default function Home() {
   const [isRecording, setIsRecording] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null)
+  const [audioTranscript, setAudioTranscript] = useState('')
+  const [audioTranscriptStatus, setAudioTranscriptStatus] = useState<'idle' | 'transcribing' | 'ready' | 'error'>('idle')
+  const [audioTranscriptError, setAudioTranscriptError] = useState('')
+  const [audioTranscriptionProvider, setAudioTranscriptionProvider] = useState<'cloud' | 'local'>('cloud')
+  const [audioModelId, setAudioModelId] = useState(DEFAULT_CLOUD_MODEL_ID)
 
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [progress, setProgress] = useState(0)
@@ -180,6 +195,44 @@ export default function Home() {
     if (result?.transcription) return buildPreviewFromContent(result.transcription, 180)
     return ''
   }, [result])
+
+  const audioSource = recordingBlob ?? audioFile
+
+  const transcribeCurrentAudio = async (source: Blob | null | undefined): Promise<string | undefined> => {
+    if (!source) return undefined
+
+    setAudioTranscriptStatus('transcribing')
+    setAudioTranscriptError('')
+
+    const transcriptResult = audioTranscriptionProvider === 'cloud'
+      ? await transcribeAudioCloud(source, {
+          modelId: audioModelId || DEFAULT_CLOUD_MODEL_ID,
+          onProgress: (message) => {
+            if (message) {
+              toast({ title: 'Transcribing audio', description: message })
+            }
+          },
+        })
+      : await transcribeAudioLocal(source, {
+          modelId: audioModelId || DEFAULT_LOCAL_MODEL_ID,
+          onProgress: (message) => {
+            if (message) {
+              toast({ title: 'Transcribing audio', description: message })
+            }
+          },
+        })
+
+    if (transcriptResult.text && !transcriptResult.error) {
+      setAudioTranscript(transcriptResult.text)
+      setAudioTranscriptStatus('ready')
+      return transcriptResult.text
+    }
+
+    setAudioTranscript('')
+    setAudioTranscriptStatus('error')
+    setAudioTranscriptError(transcriptResult.error || 'Transcription failed')
+    return undefined
+  }
 
   const cleanupRecorder = () => {
     if (recordingIntervalRef.current) {
@@ -255,6 +308,8 @@ export default function Home() {
       source.connect(analyser)
 
       recordedChunksRef.current = []
+      setAudioTranscript('')
+
       const recorder = new MediaRecorder(stream)
       mediaRecorderRef.current = recorder
 
@@ -273,12 +328,27 @@ export default function Home() {
         setAudioFile(new File([blob], `recording-${Date.now()}.webm`, { type: 'audio/webm' }))
         setAudioDurationSec(recordingSeconds)
         cleanupRecorder()
+        toast({ title: 'Recording saved', description: 'Transcribing the recording locally for higher accuracy.' })
+
+        void transcribeCurrentAudio(blob).then((transcript) => {
+          if (transcript) {
+            toast({ title: 'Recording transcribed', description: 'Local transcription completed.' })
+          } else {
+            toast({
+              title: 'Transcription fallback',
+              description: 'Could not transcribe automatically. You can still analyze the audio directly.',
+            })
+          }
+        })
       }
 
       recorder.start(200)
       setIsRecording(true)
       setRecordingSeconds(0)
       setRecordingBlob(null)
+      setAudioTranscript('')
+      setAudioTranscriptStatus('idle')
+      setAudioTranscriptError('')
       setResult(null)
 
       drawWaveform()
@@ -318,6 +388,9 @@ export default function Home() {
       setAudioFile(null)
       setAudioDurationSec(0)
       setRecordingBlob(null)
+      setAudioTranscript('')
+      setAudioTranscriptStatus('idle')
+      setAudioTranscriptError('')
       if (audioUrl) URL.revokeObjectURL(audioUrl)
       setAudioUrl('')
       if (isRecording) stopRecording()
@@ -340,16 +413,16 @@ export default function Home() {
     toast({ title: 'Cleared', description: `Cleared ${activeTab} input.` })
   }
 
-  const runProgress = async <T,>(job: () => T): Promise<T> => {
+  const runProgress = async <T,>(job: () => T | Promise<T>): Promise<T> => {
     setProgress(0)
     return new Promise((resolve) => {
       let value = 0
-      const id = window.setInterval(() => {
+      const id = window.setInterval(async () => {
         value = Math.min(95, value + Math.floor(6 + Math.random() * 12))
         setProgress(value)
         if (value >= 95) {
           window.clearInterval(id)
-          const output = job()
+          const output = await Promise.resolve(job())
           setProgress(100)
           window.setTimeout(() => resolve(output), 180)
         }
@@ -436,7 +509,7 @@ export default function Home() {
     setIsAnalyzing(true)
 
     try {
-      const analysis = await runProgress(() => {
+      const analysis = await runProgress(async () => {
         if (activeTab === 'text') {
           return analyzeTextDiscussion(discussion)
         }
@@ -445,28 +518,93 @@ export default function Home() {
           const fileName = audioFile?.name ?? 'recorded-audio.webm'
           const fileSize = audioFile?.size ?? recordingBlob?.size ?? 0
           const durationSec = audioDurationSec || recordingSeconds || 60
-          return analyzeAudioInput({ fileName, fileSize, durationSec })
+
+          let transcription = audioTranscript.trim() || undefined
+
+          if (!transcription && audioSource) {
+            toast({ title: 'Transcribing audio', description: 'Running local Whisper model in the browser.' })
+            transcription = await transcribeCurrentAudio(audioSource)
+          } else if (transcription) {
+            toast({ title: 'Audio captured', description: 'Local transcription is ready for analysis.' })
+          }
+
+          if (!transcription) {
+            toast({
+              title: 'No transcript available',
+              description: audioTranscriptError || 'Using fallback discussion analysis for this recording.',
+            })
+          }
+
+          return analyzeAudioInput({ fileName, fileSize, durationSec }, transcription)
         }
 
         if (activeTab === 'video') {
-          return analyzeVideoInput({
-            fileName: videoFile?.name ?? 'uploaded-video.mp4',
-            fileSize: videoFile?.size ?? 0,
-            durationSec: videoDurationSec || 120,
-          })
+          const fileName = videoFile?.name ?? 'uploaded-video.mp4'
+          const fileSize = videoFile?.size ?? 0
+          const durationSec = videoDurationSec || 120
+
+          // Try real transcription from video if supported
+          let transcription: string | undefined
+          if (videoFile && isVideoAudioExtractionSupported()) {
+            try {
+              const audioExtractionResult = await extractAudioFromVideoStream(videoFile)
+              if (!audioExtractionResult.error) {
+                toast({ title: 'Video audio extracted', description: 'Running local transcription now.' })
+                transcription = await transcribeAudioLocal(audioExtractionResult.audioBlob, { modelId: audioModelId }).then((localTranscript) => {
+                  if (localTranscript.text && !localTranscript.error) {
+                    toast({ title: 'Video transcribed', description: 'Local transcription completed successfully.' })
+                    return localTranscript.text
+                  }
+                  if (localTranscript.error) {
+                    console.warn('Video transcription warning:', localTranscript.error)
+                  }
+                  return undefined
+                })
+              } else {
+                console.warn('Audio extraction warning:', audioExtractionResult.error)
+              }
+            } catch (error) {
+              console.warn('Video processing error:', error)
+            }
+          }
+
+          return analyzeVideoInput({ fileName, fileSize, durationSec }, transcription)
         }
 
         if (activeTab === 'image') {
           return analyzeImageInput(imageFile?.name ?? 'uploaded-image.png', imageFile?.size ?? 0)
         }
 
-        return analyzeDocumentInput(documentFile?.name ?? 'document.txt', docText)
+        if (activeTab === 'document') {
+          const fileName = documentFile?.name ?? 'document.txt'
+          let extractedText: string | undefined
+
+          // Try real PDF text extraction if it's a PDF and supported
+          if (documentFile && isPDFExtractionSupported() && documentFile.type === 'application/pdf') {
+            try {
+              const pdfExtractionResult = await extractTextFromPDF(documentFile, { maxPages: 10 })
+              if (pdfExtractionResult.text && !pdfExtractionResult.error) {
+                extractedText = pdfExtractionResult.text
+                toast({ title: 'PDF extracted', description: `Pages processed: ${pdfExtractionResult.pageCount}` })
+              } else if (pdfExtractionResult.error) {
+                console.warn('PDF extraction warning:', pdfExtractionResult.error)
+              }
+            } catch (error) {
+              console.warn('PDF extraction error:', error)
+            }
+          }
+
+          return analyzeDocumentInput(fileName, docText || '', extractedText)
+        }
+
+        return analyzeTextDiscussion('No input provided')
       })
 
       setResult(analysis)
       createHistoryEntry(analysis)
       toast({ title: 'Analysis complete', description: 'Structured insights generated successfully.' })
-    } catch {
+    } catch (error) {
+      console.error('Analysis error:', error)
       toast({ title: 'Analysis failed', description: 'Something went wrong during analysis.', variant: 'destructive' })
     } finally {
       setIsAnalyzing(false)
@@ -530,11 +668,11 @@ export default function Home() {
 
   const resultStats = result
     ? [
-        { label: 'Participants', value: String(result.participants.length) },
-        { label: 'Decisions', value: String(result.decisions.length) },
-        { label: 'Action Items', value: String(result.actionItems.length) },
-        { label: 'Topics', value: String(result.topics.length) },
-      ]
+      { label: 'Participants', value: String(result.participants.length) },
+      { label: 'Decisions', value: String(result.decisions.length) },
+      { label: 'Action Items', value: String(result.actionItems.length) },
+      { label: 'Topics', value: String(result.topics.length) },
+    ]
     : []
 
   return (
@@ -669,9 +807,8 @@ export default function Home() {
                             </AvatarFallback>
                           </Avatar>
                           <span
-                            className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-slate-900 ${
-                              member.status === 'online' ? 'bg-green-500' : member.status === 'away' ? 'bg-yellow-500' : 'bg-slate-300'
-                            }`}
+                            className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-slate-900 ${member.status === 'online' ? 'bg-green-500' : member.status === 'away' ? 'bg-yellow-500' : 'bg-slate-300'
+                              }`}
                           />
                         </div>
                         <div className="min-w-0">
@@ -751,8 +888,71 @@ export default function Home() {
                           const url = URL.createObjectURL(file)
                           setAudioUrl(url)
                           setResult(null)
+                          setAudioTranscript('')
+                          setAudioTranscriptStatus('idle')
+                          setAudioTranscriptError('')
+                          void transcribeCurrentAudio(file)
                         }}
                       />
+                    </div>
+
+                    <div className="rounded-xl border p-3 bg-white dark:bg-slate-900">
+                      <LabelRow icon={<Sparkles className="size-4" />} title="Transcription Provider" />
+                      <select
+                        value={audioTranscriptionProvider}
+                        onChange={(event) => {
+                          const nextProvider = event.target.value as 'cloud' | 'local'
+                          setAudioTranscriptionProvider(nextProvider)
+                          setAudioModelId(nextProvider === 'cloud' ? DEFAULT_CLOUD_MODEL_ID : DEFAULT_LOCAL_MODEL_ID)
+                          setAudioTranscript('')
+                          setAudioTranscriptStatus('idle')
+                          setAudioTranscriptError('')
+                          const source = audioFile ?? recordingBlob
+                          if (source) {
+                            void transcribeCurrentAudio(source)
+                          }
+                        }}
+                        className="w-full rounded-md border bg-background px-3 py-2 text-sm"
+                      >
+                        <option value="cloud">Groq Cloud (recommended)</option>
+                        <option value="local">Local Browser Model</option>
+                      </select>
+                      <p className="mt-2 text-xs text-slate-500">
+                        Cloud is more reliable. Local is kept as a fallback for offline testing.
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border p-3 bg-white dark:bg-slate-900">
+                      <LabelRow icon={<Sparkles className="size-4" />} title={audioTranscriptionProvider === 'cloud' ? 'Cloud Transcription Model' : 'Local Transcription Model'} />
+                      <select
+                        value={audioModelId}
+                        onChange={(event) => {
+                          setAudioModelId(event.target.value)
+                          setAudioTranscript('')
+                          setAudioTranscriptStatus('idle')
+                          setAudioTranscriptError('')
+                          const source = audioFile ?? recordingBlob
+                          if (source) {
+                            void transcribeCurrentAudio(source)
+                          }
+                        }}
+                        className="w-full rounded-md border bg-background px-3 py-2 text-sm"
+                      >
+                        {audioTranscriptionProvider === 'cloud'
+                          ? CLOUD_TRANSCRIPTION_OPTIONS.map((model) => (
+                              <option key={model.id} value={model.id}>
+                                {model.label}
+                              </option>
+                            ))
+                          : LOCAL_MODEL_OPTIONS.map((model) => (
+                              <option key={model.id} value={model.id}>
+                                {model.label}
+                              </option>
+                            ))}
+                      </select>
+                      <p className="mt-2 text-xs text-slate-500">
+                        Cloud mode uses Groq&apos;s Whisper models. Local mode uses the browser model fallback.
+                      </p>
                     </div>
 
                     <div className="rounded-xl border p-3 bg-white dark:bg-slate-900">
@@ -771,6 +971,34 @@ export default function Home() {
                       </div>
 
                       <canvas ref={canvasRef} width={820} height={90} className="w-full h-22.5 rounded-lg border bg-purple-50 dark:bg-purple-950/20" />
+                    </div>
+
+                    <div className="rounded-xl border p-3 bg-white dark:bg-slate-900">
+                      <LabelRow icon={<FileText className="size-4" />} title="Transcript Panel" />
+                      <div className="mb-2 flex items-center gap-2 text-xs text-slate-500">
+                        <Badge variant="secondary">{audioTranscriptionProvider === 'cloud' ? audioModelId : audioModelId.replace('Xenova/', '')}</Badge>
+                        <span>
+                          {audioTranscriptStatus === 'transcribing'
+                            ? 'Transcribing now'
+                            : audioTranscriptStatus === 'ready'
+                              ? 'Transcript ready'
+                              : audioTranscriptStatus === 'error'
+                                ? 'Transcription error'
+                                : 'Waiting for audio'}
+                        </span>
+                      </div>
+                      {audioTranscript ? (
+                        <div className="max-h-56 overflow-auto rounded-lg border bg-slate-50 p-3 text-sm whitespace-pre-wrap dark:bg-slate-800/60">
+                          {audioTranscript}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed p-3 text-sm text-slate-500">
+                          No transcript yet. Upload audio or stop recording to generate one.
+                        </div>
+                      )}
+                      {audioTranscriptError && (
+                        <p className="mt-2 text-xs text-red-600 dark:text-red-400">{audioTranscriptError}</p>
+                      )}
                     </div>
 
                     {audioUrl && (
